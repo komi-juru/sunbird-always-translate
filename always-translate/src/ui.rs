@@ -242,8 +242,8 @@ pub fn open_channel_dialog(channel_id: u64, cfg: &PluginSettings) -> Result<Acti
    .map_err(|e| format!("{e:?}"))?;
    root.insert(&toggle, None);
 
-   // Language select
-   root.insert(&label_text("Target language")?, None);
+   // Outgoing / channel language select
+   root.insert(&label_text("Outgoing language")?, None);
    let lang_entries: Vec<SelectEntry> = LANGUAGES
       .iter()
       .map(|(v, l)| SelectEntry {

@@ -129,9 +129,10 @@ use crate::ui::{
 const LOADING_TEXT: &str = "···";
 const LOADING_RGB: u32 = 0x0094_9ba4;
 const LOADING_TICK_MS: u32 = 50;
+const FADE_TICK_MS: u32 = 16;
 const LOADING_INTRO_MS: f32 = 180.0;
 const LOADING_BREATHE_PERIOD_MS: f32 = 1400.0;
-const FADE_IN_DURATION_MS: u64 = 320;
+const FADE_IN_DURATION_MS: u64 = 220;
 const FAILED_COLOR: u32 = 0xbbf0_7178;
 const CHANNEL_BADGE_COLOR: u32 = 0xaa94_9ba4;
 
@@ -338,14 +339,7 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
          return Some(EvalOutcome::None);
       }
       let text = msg.translatable_text(cfg.translate_embeds);
-      let target_lang = resolve_reading_language(
-         eff.config
-            .as_ref()
-            .map(|c| c.lang.as_str())
-            .filter(|s| !s.is_empty() && *s != "auto")
-            .unwrap_or(&cfg.target_lang),
-         &st.discord_locale,
-      );
+      let target_lang = resolve_reading_language(&cfg.target_lang, &st.discord_locale);
       if !should_translate(text, &target_lang, "", &st.discord_locale) {
          return Some(EvalOutcome::None);
       }
@@ -525,6 +519,7 @@ async fn run_batch_group(
          let mut ok_count = 0usize;
          let mut skip_count = 0usize;
          let mut fail_count = 0usize;
+         let fade_single = sent_count == 1;
          STATE.with_borrow_mut(|st| {
             let valid_gen = st.cache_generation == generation;
             for (task, tok) in tokenized_entries {
@@ -547,7 +542,9 @@ async fn run_batch_group(
                         st.failed_msgs.remove(&task.message_id);
                         st.cache_set(task.cache_key, clean.clone());
                         st.displayed_by_msg.insert(task.message_id, clean);
-                        st.fade_in_started.insert(task.message_id, now);
+                        if fade_single {
+                           st.fade_in_started.insert(task.message_id, now);
+                        }
                      },
                      Ok(None) => {
                         skip_count += 1;
@@ -571,7 +568,9 @@ async fn run_batch_group(
             &format!("[batch] done {elapsed}ms ch={channel_id}: ok={ok_count} skip={skip_count} fail={fail_count} (sent={sent_count})"),
          );
          schedule_cache_save();
-         ensure_loading_loop();
+         if fade_single && ok_count > 0 {
+            ensure_loading_loop();
+         }
          for id in updated_ids {
             invalidate_message(Some(id));
          }
@@ -615,14 +614,7 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
    if !cfg.has_credentials(provider) {
       return;
    }
-   let target_lang = resolve_reading_language(
-      eff.config
-         .as_ref()
-         .map(|c| c.lang.as_str())
-         .filter(|s| !s.is_empty() && *s != "auto")
-         .unwrap_or(&cfg.target_lang),
-      &locale,
-   );
+   let target_lang = resolve_reading_language(&cfg.target_lang, &locale);
    let text = msg.translatable_text(cfg.translate_embeds);
    if !should_translate(text, &target_lang, "", &locale) {
       return;
@@ -738,14 +730,7 @@ async fn retry_stored_message(msg: StoredMessage) {
          let scope = cfg.provider_target(provider).scope_hash();
          st.backoffs.remove(&scope);
       }
-      let target_lang = resolve_reading_language(
-         eff.config
-            .as_ref()
-            .map(|c| c.lang.as_str())
-            .filter(|s| !s.is_empty() && *s != "auto")
-            .unwrap_or(&cfg.target_lang),
-         &st.discord_locale,
-      );
+      let target_lang = resolve_reading_language(&cfg.target_lang, &st.discord_locale);
       let cache_key = st.cache_key(ch_id, &engine, &target_lang, &text, &cfg);
       st.cache_map.remove(&cache_key);
    });
@@ -1192,7 +1177,14 @@ impl Plugin for AlwaysTranslate {
          },
          TAG_DEFER_LOADING => {
             loop {
-               host::sleep(LOADING_TICK_MS).await;
+               let tick_ms = STATE.with_borrow(|st| {
+                  if st.fade_in_started.is_empty() {
+                     LOADING_TICK_MS
+                  } else {
+                     FADE_TICK_MS
+                  }
+               });
+               host::sleep(tick_ms).await;
                let now = host::now();
                let (ids, done) = STATE.with_borrow_mut(|st| {
                   let mut ids: Vec<u64> = st.in_flight_msgs.iter().copied().collect();
