@@ -10,7 +10,7 @@ use sunbird::plugin::{
    commands::{self, Branch, Command, CommandShape, Invocation, Outcome, Subcommand},
    discord::{self, Endpoint, Interceptor, Method as DiscordMethod, Request as DiscordRequest, Route},
    discord_write::{self, Write as DiscordWriteReq, WriteMethod},
-   entities::Body,
+   entities::{Body, Message as DiscordMessage},
    gateway::{self, Filter as GatewayFilter, Payload, Subscription},
    host,
    log::{self, Level},
@@ -31,7 +31,11 @@ use sunbird::plugin::{
       Node,
       Piece,
       Rendered,
+      Toggle,
       add_menu_action,
+      add_message_action,
+      add_message_button,
+      add_message_click,
       copy,
       current_place,
       decorate,
@@ -94,6 +98,7 @@ use crate::ui::{
    TAG_DEFER_BATCH,
    TAG_DEFER_LOADING,
    TAG_DEFER_LOOKUP,
+   TAG_DEFER_RETRY,
    TAG_DEFER_SAVE_CACHE,
    TAG_DEFER_THREAD,
    TAG_DISCORD_OBS_MESSAGES,
@@ -108,6 +113,9 @@ use crate::ui::{
    TAG_MGR_ADD_CURRENT,
    TAG_MGR_EDIT_BASE,
    TAG_MGR_REMOVE_BASE,
+   TAG_MSG_RETRY_BTN,
+   TAG_MSG_RETRY_CLICK,
+   TAG_MSG_RETRY_MENU,
    TAG_OUT_CANCEL,
    TAG_OUT_COPY,
    TAG_OUT_INPUT,
@@ -118,9 +126,13 @@ use crate::ui::{
    show_toast,
 };
 
-const LOADING_FRAMES: &[&str] = &["•", "• •", "• • •"];
-const LOADING_COLOR: u32 = 0x9994_9ba4;
-const LOADING_INTERVAL_MS: u32 = 400;
+const LOADING_TEXT: &str = "···";
+const LOADING_RGB: u32 = 0x0094_9ba4;
+const LOADING_TICK_MS: u32 = 50;
+const LOADING_INTRO_MS: f32 = 180.0;
+const LOADING_BREATHE_PERIOD_MS: f32 = 1400.0;
+const FADE_IN_DURATION_MS: u64 = 320;
+const FAILED_COLOR: u32 = 0xbbf0_7178;
 const CHANNEL_BADGE_COLOR: u32 = 0xaa94_9ba4;
 
 struct HeaderButton {
@@ -135,6 +147,9 @@ struct Registrations {
    header_btn:     Option<HeaderButton>,
    composer_btn:   Option<Mounted>,
    channel_menu:   Option<Action>,
+   msg_retry_menu: Option<Action>,
+   msg_retry_btn:  Option<Action>,
+   msg_retry_click: Option<Mounted>,
    slash_cmd:      Option<Command>,
    gw_subs:        Vec<Subscription>,
    obs_messages:   Option<Interceptor>,
@@ -212,7 +227,7 @@ fn schedule_cache_save() {
 
 fn ensure_loading_loop() {
    let should_start = STATE.with_borrow_mut(|st| {
-      if st.loading_loop_active || st.in_flight_msgs.is_empty() {
+      if st.loading_loop_active || (st.in_flight_msgs.is_empty() && st.fade_in_started.is_empty()) {
          return false;
       }
       st.loading_loop_active = true;
@@ -223,11 +238,26 @@ fn ensure_loading_loop() {
    }
 }
 
-fn make_rendered(text: &str, cfg: &PluginSettings) -> Rendered {
-   let color = if cfg.use_custom_color {
+fn make_rendered(text: &str, cfg: &PluginSettings, fade_started_at: Option<u64>) -> Rendered {
+   let base_color = if cfg.use_custom_color {
       parse_hex_color_argb(&cfg.translation_color)
    } else {
       None
+   };
+   let color = match fade_started_at {
+      Some(started) => {
+         let elapsed = host::now().saturating_sub(started);
+         if elapsed >= FADE_IN_DURATION_MS {
+            base_color
+         } else {
+            let t = (elapsed as f32 / FADE_IN_DURATION_MS as f32).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let alpha = (24.0 + 231.0 * eased).round().clamp(1.0, 255.0) as u32;
+            let rgb = base_color.map_or(LOADING_RGB, |c| c & 0x00FF_FFFF);
+            Some((alpha << 24) | rgb)
+         }
+      },
+      None => base_color,
    };
    Rendered {
       pieces: vec![Piece {
@@ -239,12 +269,34 @@ fn make_rendered(text: &str, cfg: &PluginSettings) -> Rendered {
    }
 }
 
-fn make_loading_rendered(frame: usize, cfg: &PluginSettings) -> Rendered {
-   let dots = LOADING_FRAMES[frame % LOADING_FRAMES.len()];
+fn make_loading_rendered(started_at: u64, cfg: &PluginSettings) -> Rendered {
+   let t = host::now().saturating_sub(started_at) as f32;
+   let intro_t = (t / LOADING_INTRO_MS).clamp(0.0, 1.0);
+   let intro = 1.0 - (1.0 - intro_t).powi(2);
+   let phase = (t / LOADING_BREATHE_PERIOD_MS) * std::f32::consts::TAU;
+   let wave = 0.5 - 0.5 * phase.cos();
+   let alpha = ((52.0 + 138.0 * wave) * intro).round().clamp(1.0, 255.0) as u32;
+   // Avoid `-# ` during loading so Sunbird's LineKind::Subtext doesn't override breathing alpha.
+   let text = match cfg.translation_style.as_str() {
+      "quote" => format!(">>> {LOADING_TEXT}"),
+      "quote-sub" => format!("> {LOADING_TEXT}"),
+      _ => LOADING_TEXT.to_owned(),
+   };
    Rendered {
       pieces: vec![Piece {
-         text:  format_with_style(dots, &cfg.translation_style),
-         color: Some(LOADING_COLOR),
+         text,
+         color: Some((alpha << 24) | LOADING_RGB),
+         icons: Vec::new(),
+      }],
+      tint:   None,
+   }
+}
+
+fn make_failed_rendered(cfg: &PluginSettings) -> Rendered {
+   Rendered {
+      pieces: vec![Piece {
+         text:  format_with_style("Translation failed  ↻", &cfg.translation_style),
+         color: Some(FAILED_COLOR),
          icons: Vec::new(),
       }],
       tint:   None,
@@ -264,7 +316,7 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
    let quick = STATE.with_borrow_mut(|st| -> Option<EvalOutcome> {
       if let Some(orig) = st.get_outgoing_original(ch_id, &msg.content, msg_id) {
          st.displayed_by_msg.insert(msg_id, orig.clone());
-         return Some(EvalOutcome::Rendered(make_rendered(&orig, cfg)));
+         return Some(EvalOutcome::Rendered(make_rendered(&orig, cfg, None)));
       }
       let current_uid = st.current_user_id.or_else(host::current_user);
       if current_uid.is_some() && msg.author_id == current_uid {
@@ -303,10 +355,15 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
             return Some(EvalOutcome::None);
          }
          st.displayed_by_msg.insert(msg_id, cached.clone());
-         return Some(EvalOutcome::Rendered(make_rendered(&cached, cfg)));
+         let fade_started = st.fade_in_started.get(&msg_id).copied();
+         return Some(EvalOutcome::Rendered(make_rendered(&cached, cfg, fade_started)));
+      }
+      if st.failed_msgs.contains(&msg_id) {
+         return Some(EvalOutcome::Rendered(make_failed_rendered(cfg)));
       }
       if st.in_flight_msgs.contains(&msg_id) {
-         return Some(EvalOutcome::Rendered(make_loading_rendered(st.loading_frame, cfg)));
+         let started = *st.loading_started_at.get_or_insert_with(host::now);
+         return Some(EvalOutcome::Rendered(make_loading_rendered(started, cfg)));
       }
 
       let seq = st.next_task_seq;
@@ -317,6 +374,7 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
          .map(|c| c.ai_custom_prompt.clone())
          .unwrap_or_default();
       st.in_flight_msgs.insert(msg_id);
+      st.loading_started_at.get_or_insert_with(host::now);
       Some(EvalOutcome::EnqueueBatch(PendingBatchTask {
          task_id: format!("t{seq}"),
          message_id: msg_id,
@@ -368,6 +426,7 @@ async fn flush_channel_batch(channel_id: u64) {
       let cfg = PluginSettings::load();
 
       // Split into chunks of MAX_BATCH_MESSAGES grouped by (target_lang, custom_prompt, engine)
+      let queued_count = tasks.len();
       let mut groups: Vec<Vec<PendingBatchTask>> = Vec::new();
       for task in tasks {
          if let Some(g) = groups.iter_mut().find(|g| {
@@ -381,6 +440,14 @@ async fn flush_channel_batch(channel_id: u64) {
             groups.push(vec![task]);
          }
       }
+
+      log::write(
+         Level::Info,
+         &format!(
+            "[batch] ch={channel_id} queued={queued_count} -> {} group(s) (max={MAX_BATCH_MESSAGES})",
+            groups.len()
+         ),
+      );
 
       for group in groups {
          run_batch_group(channel_id, group, generation, &cfg).await;
@@ -437,11 +504,27 @@ async fn run_batch_group(
       return;
    }
 
+   let sent_count = api_messages.len();
+   let t0 = host::now();
+   log::write(
+      Level::Info,
+      &format!(
+         "[batch] sending {sent_count} msg(s) ch={channel_id} -> {} ({}) lang={target_lang}",
+         target.provider.display_name(),
+         target.model
+      ),
+   );
+
    let context = STATE.with_borrow(|st| st.build_context(channel_id, &msg_ids, true));
 
    match translate_batch_raw(&target, &api_messages, &target_lang, &custom_prompt, &tone, &context).await {
       Ok(results) => {
+         let elapsed = host::now().saturating_sub(t0);
+         let now = host::now();
          let mut updated_ids = Vec::new();
+         let mut ok_count = 0usize;
+         let mut skip_count = 0usize;
+         let mut fail_count = 0usize;
          STATE.with_borrow_mut(|st| {
             let valid_gen = st.cache_generation == generation;
             for (task, tok) in tokenized_entries {
@@ -460,31 +543,51 @@ async fn run_batch_group(
                      false,
                   ) {
                      Ok(Some(clean)) => {
+                        ok_count += 1;
+                        st.failed_msgs.remove(&task.message_id);
                         st.cache_set(task.cache_key, clean.clone());
                         st.displayed_by_msg.insert(task.message_id, clean);
+                        st.fade_in_started.insert(task.message_id, now);
                      },
                      Ok(None) => {
+                        skip_count += 1;
+                        st.failed_msgs.remove(&task.message_id);
                         st.cache_set(task.cache_key, String::new());
                      },
                      Err(err) => {
+                        fail_count += 1;
+                        st.failed_msgs.insert(task.message_id);
                         log::write(Level::Debug, &format!("Batch postprocess failed: {}", err.message));
                      },
                   }
+               } else {
+                  fail_count += 1;
+                  st.failed_msgs.insert(task.message_id);
                }
             }
          });
+         log::write(
+            Level::Info,
+            &format!("[batch] done {elapsed}ms ch={channel_id}: ok={ok_count} skip={skip_count} fail={fail_count} (sent={sent_count})"),
+         );
          schedule_cache_save();
+         ensure_loading_loop();
          for id in updated_ids {
             invalidate_message(Some(id));
          }
       },
       Err(err) => {
-         log::write(Level::Warn, &format!("Batch translation failed: {}", err.display_with_status()));
+         let elapsed = host::now().saturating_sub(t0);
+         log::write(
+            Level::Warn,
+            &format!("[batch] failed {elapsed}ms ch={channel_id} ({sent_count} msg(s)): {}", err.display_with_status()),
+         );
          show_toast(&format!("Translation error {}: {}", err.display_with_status(), target.model), true);
          let mut ids = Vec::new();
          STATE.with_borrow_mut(|st| {
             for (task, _) in tokenized_entries {
                st.in_flight_msgs.remove(&task.message_id);
+               st.failed_msgs.insert(task.message_id);
                ids.push(task.message_id);
             }
          });
@@ -536,7 +639,13 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
       return;
    }
 
-   let already = STATE.with_borrow_mut(|st| !st.in_flight_msgs.insert(msg_id));
+   let already = STATE.with_borrow_mut(|st| {
+      let inserted = st.in_flight_msgs.insert(msg_id);
+      if inserted {
+         st.loading_started_at.get_or_insert_with(host::now);
+      }
+      !inserted
+   });
    if already {
       return;
    }
@@ -548,6 +657,16 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
       .as_ref()
       .map(|c| c.ai_custom_prompt.clone())
       .unwrap_or_default();
+
+   let t0 = host::now();
+   log::write(
+      Level::Info,
+      &format!(
+         "[live] sending msg={msg_id} ch={ch_id} -> {} ({}) lang={target_lang}",
+         provider.display_name(),
+         cfg.provider_target(provider).model
+      ),
+   );
 
    match safe_translate_single(
       text,
@@ -561,18 +680,27 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
    .await
    {
       Ok(Some(translated)) => {
+         let elapsed = host::now().saturating_sub(t0);
+         log::write(Level::Info, &format!("[live] done {elapsed}ms msg={msg_id}: ok"));
+         let now = host::now();
          STATE.with_borrow_mut(|st| {
             st.in_flight_msgs.remove(&msg_id);
+            st.failed_msgs.remove(&msg_id);
             if st.cache_generation == generation {
                st.cache_set(cache_key, translated.clone());
                st.displayed_by_msg.insert(msg_id, translated);
+               st.fade_in_started.insert(msg_id, now);
             }
          });
          schedule_cache_save();
+         ensure_loading_loop();
       },
       Ok(None) => {
+         let elapsed = host::now().saturating_sub(t0);
+         log::write(Level::Info, &format!("[live] done {elapsed}ms msg={msg_id}: skip"));
          STATE.with_borrow_mut(|st| {
             st.in_flight_msgs.remove(&msg_id);
+            st.failed_msgs.remove(&msg_id);
             if st.cache_generation == generation {
                st.cache_set(cache_key, String::new());
             }
@@ -580,13 +708,49 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
          schedule_cache_save();
       },
       Err(err) => {
+         let elapsed = host::now().saturating_sub(t0);
+         log::write(
+            Level::Warn,
+            &format!("[live] failed {elapsed}ms msg={msg_id}: {}", err.display_with_status()),
+         );
          STATE.with_borrow_mut(|st| {
             st.in_flight_msgs.remove(&msg_id);
+            st.failed_msgs.insert(msg_id);
          });
          show_toast(&format!("Translation error {}", err.display_with_status()), true);
       },
    }
    invalidate_message(Some(msg_id));
+}
+
+async fn retry_stored_message(msg: StoredMessage) {
+   let cfg = PluginSettings::load();
+   let msg_id = msg.id;
+   let ch_id = msg.channel_id;
+   let text = msg.translatable_text(cfg.translate_embeds).to_owned();
+   STATE.with_borrow_mut(|st| {
+      st.record_message(msg.clone());
+      st.failed_msgs.remove(&msg_id);
+      st.displayed_by_msg.remove(&msg_id);
+      let eff = st.get_channel_config(ch_id, &cfg);
+      let engine = st.effective_engine(eff.config.as_ref(), &cfg);
+      if let Some(provider) = Provider::from_engine(&engine) {
+         let scope = cfg.provider_target(provider).scope_hash();
+         st.backoffs.remove(&scope);
+      }
+      let target_lang = resolve_reading_language(
+         eff.config
+            .as_ref()
+            .map(|c| c.lang.as_str())
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .unwrap_or(&cfg.target_lang),
+         &st.discord_locale,
+      );
+      let cache_key = st.cache_key(ch_id, &engine, &target_lang, &text, &cfg);
+      st.cache_map.remove(&cache_key);
+   });
+   invalidate_message(Some(msg_id));
+   translate_live_message(msg, cfg).await;
 }
 
 async fn translate_and_send_composer(channel_override: Option<u64>) {
@@ -853,6 +1017,21 @@ impl Plugin for AlwaysTranslate {
       )
       .ok();
 
+      // 4b. Message right-click menu & hover toolbar retry button
+      let retry_action = MessageAction {
+         row:         UiChoice {
+            label:  "Retry Translation".into(),
+            icon:   Some(Icon::Mana("Language".into())),
+            danger: false,
+         },
+         priority:    10,
+         conditional: true,
+         children:    Vec::new(),
+      };
+      regs.msg_retry_menu = add_message_action(TAG_MSG_RETRY_MENU, &retry_action).ok();
+      regs.msg_retry_btn = add_message_button(TAG_MSG_RETRY_BTN, &retry_action).ok();
+      regs.msg_retry_click = add_message_click(TAG_MSG_RETRY_CLICK).ok();
+
       // 5. Slash command /alwaystranslate
       regs.slash_cmd = register_slash_command();
 
@@ -893,6 +1072,7 @@ impl Plugin for AlwaysTranslate {
    async fn setting_changed(_key: String, _value: SettingValue) {
       STATE.with_borrow_mut(|st| {
          st.lookup_attempted.clear();
+         st.failed_msgs.clear();
       });
       invalidate_message(None);
       invalidate_channels(None);
@@ -953,6 +1133,15 @@ impl Plugin for AlwaysTranslate {
             })
          },
          TAG_DECOR_MSG => {
+            // Fast path during fade-in: skip channel/language/cache-key recomputation
+            if let Some((text, started)) = STATE.with_borrow(|st| {
+               let &started = st.fade_in_started.get(&id)?;
+               let text = st.displayed_by_msg.get(&id)?.clone();
+               Some((text, started))
+            }) {
+               return Some(make_rendered(&text, &cfg, Some(started)));
+            }
+
             // Fast path: check cached message or drawn message synchronously
             let msg_opt = STATE.with_borrow(|st| st.msg_by_id.get(&id).cloned()).or_else(|| {
                let drawn = stores::drawn_message(id)?;
@@ -978,9 +1167,9 @@ impl Plugin for AlwaysTranslate {
                EvalOutcome::Rendered(r) => Some(r),
                EvalOutcome::None => None,
                EvalOutcome::EnqueueBatch(task) => {
-                  let frame = STATE.with_borrow(|st| st.loading_frame);
+                  let started = STATE.with_borrow_mut(|st| *st.loading_started_at.get_or_insert_with(host::now));
                   enqueue_for_batch(task);
-                  Some(make_loading_rendered(frame, &cfg))
+                  Some(make_loading_rendered(started, &cfg))
                },
             }
          },
@@ -1003,20 +1192,34 @@ impl Plugin for AlwaysTranslate {
          },
          TAG_DEFER_LOADING => {
             loop {
-               host::sleep(LOADING_INTERVAL_MS).await;
-               let ids: Vec<u64> = STATE.with_borrow_mut(|st| {
+               host::sleep(LOADING_TICK_MS).await;
+               let now = host::now();
+               let (ids, done) = STATE.with_borrow_mut(|st| {
+                  let mut ids: Vec<u64> = st.in_flight_msgs.iter().copied().collect();
                   if st.in_flight_msgs.is_empty() {
-                     st.loading_loop_active = false;
-                     return Vec::new();
+                     st.loading_started_at = None;
                   }
-                  st.loading_frame = (st.loading_frame + 1) % LOADING_FRAMES.len();
-                  st.in_flight_msgs.iter().copied().collect()
+                  let mut finished_fades = Vec::new();
+                  for (&mid, &started) in &st.fade_in_started {
+                     ids.push(mid);
+                     if now.saturating_sub(started) >= FADE_IN_DURATION_MS {
+                        finished_fades.push(mid);
+                     }
+                  }
+                  for mid in finished_fades {
+                     st.fade_in_started.remove(&mid);
+                  }
+                  let empty = st.in_flight_msgs.is_empty() && st.fade_in_started.is_empty();
+                  if empty {
+                     st.loading_loop_active = false;
+                  }
+                  (ids, empty)
                });
-               if ids.is_empty() {
-                  break;
-               }
                for mid in ids {
                   invalidate_message(Some(mid));
+               }
+               if done {
+                  break;
                }
             }
          },
@@ -1035,6 +1238,21 @@ impl Plugin for AlwaysTranslate {
                   invalidate_message(None);
                   invalidate_channels(Some(id));
                }
+            }
+         },
+         TAG_DEFER_RETRY => {
+            let stored = STATE.with_borrow(|st| st.msg_by_id.get(&id).cloned()).or_else(|| {
+               let drawn = stores::drawn_message(id)?;
+               stored_message_from_json(&drawn.json())
+            });
+            let msg = match stored {
+               Some(m) => Some(m),
+               None => stores::find_message(id)
+                  .await
+                  .and_then(|m| stored_message_from_json(&m.json())),
+            };
+            if let Some(m) = msg {
+               retry_stored_message(m).await;
             }
          },
          _ => {},
@@ -1152,6 +1370,64 @@ impl Plugin for AlwaysTranslate {
       }
    }
 
+   fn action_visible(tag: u32, message: &DiscordMessage) -> bool {
+      let Some(msg_id) = message.id() else {
+         return false;
+      };
+      match tag {
+         TAG_MSG_RETRY_BTN => STATE.with_borrow(|st| st.failed_msgs.contains(&msg_id)),
+         TAG_MSG_RETRY_MENU => {
+            if STATE.with_borrow(|st| st.failed_msgs.contains(&msg_id) || st.displayed_by_msg.contains_key(&msg_id)) {
+               return true;
+            }
+            let Some(ch_id) = message.channel() else {
+               return false;
+            };
+            let cfg = PluginSettings::load();
+            let eff = STATE.with_borrow_mut(|st| st.get_channel_config(ch_id, &cfg));
+            eff.allowed && message.content().is_some_and(|c| !c.trim().is_empty())
+         },
+         _ => false,
+      }
+   }
+
+   fn message_clicked(tag: u32, message: &DiscordMessage) -> bool {
+      if tag != TAG_MSG_RETRY_CLICK {
+         return false;
+      }
+      let Some(msg_id) = message.id() else {
+         return false;
+      };
+      let is_failed = STATE.with_borrow_mut(|st| {
+         if !st.failed_msgs.remove(&msg_id) {
+            return false;
+         }
+         if !st.msg_by_id.contains_key(&msg_id)
+            && let Some(stored) = stored_message_from_json(&message.json())
+         {
+            st.record_message(stored);
+         }
+         true
+      });
+      if is_failed {
+         host::defer(TAG_DEFER_RETRY, msg_id);
+      }
+      is_failed
+   }
+
+   async fn message_action(tag: u32, _child: Option<u32>, message: &DiscordMessage) {
+      if tag != TAG_MSG_RETRY_MENU && tag != TAG_MSG_RETRY_BTN {
+         return;
+      }
+      let stored = stored_message_from_json(&message.json()).or_else(|| {
+         let id = message.id()?;
+         STATE.with_borrow(|st| st.msg_by_id.get(&id).cloned())
+      });
+      if let Some(msg) = stored {
+         retry_stored_message(msg).await;
+      }
+   }
+
    async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
       if tag == TAG_MENU_CHANNEL && target == MenuTarget::Channel {
          let cfg = PluginSettings::load();
@@ -1189,8 +1465,18 @@ impl Plugin for AlwaysTranslate {
          TAG_CH_TOGGLE => {
             if let UiEvent::Toggled(on) = event {
                DIALOG.with_borrow_mut(|d| {
-                  if let ActiveDialog::Channel { draft, .. } = d {
+                  if let ActiveDialog::Channel {
+                     toggle_node,
+                     toggle_label,
+                     draft,
+                     ..
+                  } = d
+                  {
                      draft.enabled_in_list = on;
+                     let _ = toggle_node.update(&Component::Toggle(Toggle {
+                        label: toggle_label.clone(),
+                        on,
+                     }));
                   }
                });
             }
@@ -1237,13 +1523,18 @@ impl Plugin for AlwaysTranslate {
                _ => None,
             });
             if let Some(d) = draft {
-               let has_custom = d.enabled_in_list
-                  || d.lang != "auto"
-                  || d.engine != "default"
-                  || !d.ai_custom_prompt.trim().is_empty()
-                  || !d.outgoing_custom_prompt.trim().is_empty();
+               let cfg = PluginSettings::load();
+               let should_save = if cfg.translation_mode == "whitelist" {
+                  d.enabled_in_list
+               } else {
+                  d.enabled_in_list
+                     || d.lang != "auto"
+                     || d.engine != "default"
+                     || !d.ai_custom_prompt.trim().is_empty()
+                     || !d.outgoing_custom_prompt.trim().is_empty()
+               };
                STATE.with_borrow_mut(|st| {
-                  if has_custom {
+                  if should_save {
                      st.upsert_channel(ChannelConfig {
                         id:                     d.channel_id,
                         name:                   d.channel_label.clone(),

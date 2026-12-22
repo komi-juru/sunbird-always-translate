@@ -76,7 +76,7 @@ impl PluginSettings {
          translation_tone:   get_text_or("translationTone", "natural"),
          translate_embeds:   get_bool_or("translateEmbeds", true),
          translation_style:  get_text_or("translationStyle", "quote"),
-         use_custom_color:   get_bool_or("useCustomColor", true),
+         use_custom_color:   get_bool_or("useCustomColor", false),
          translation_color:  get_text_or("translationColor", "#9aff99"),
       }
    }
@@ -301,7 +301,7 @@ pub fn define_plugin_settings() {
          "useCustomColor",
          "Use custom translation text color",
          Some("When off, uses Discord's default muted text color."),
-         SettingKind::Switch(SwitchSpec { default: true, holds: None }),
+         SettingKind::Switch(SwitchSpec { default: false, holds: None }),
       ),
       Field {
          key:         "translationColor".into(),
@@ -544,8 +544,10 @@ pub struct AppState {
    // Displayed/UI state
    pub displayed_by_msg:    HashMap<u64, String>,
    pub in_flight_msgs:      HashSet<u64>,
+   pub failed_msgs:         HashSet<u64>,
+   pub fade_in_started:     HashMap<u64, u64>,
    pub lookup_attempted:    HashSet<u64>,
-   pub loading_frame:       usize,
+   pub loading_started_at:  Option<u64>,
    pub loading_loop_active: bool,
 
    // Outgoing originals: (channel_id, normalized_translated_text) -> original_text
@@ -592,8 +594,10 @@ impl Default for AppState {
          cache_generation:    1,
          displayed_by_msg:    HashMap::new(),
          in_flight_msgs:      HashSet::new(),
+         failed_msgs:         HashSet::new(),
+         fade_in_started:     HashMap::new(),
          lookup_attempted:    HashSet::new(),
-         loading_frame:       0,
+         loading_started_at:  None,
          loading_loop_active: false,
          outgoing_by_text:    HashMap::new(),
          outgoing_by_msg:     HashMap::new(),
@@ -817,6 +821,9 @@ impl AppState {
       self.cache_dirty = false;
       self.displayed_by_msg.clear();
       self.in_flight_msgs.clear();
+      self.failed_msgs.clear();
+      self.fade_in_started.clear();
+      self.loading_started_at = None;
       self.lookup_attempted.clear();
       self.outgoing_by_text.clear();
       self.outgoing_by_msg.clear();

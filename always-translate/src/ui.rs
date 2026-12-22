@@ -34,6 +34,9 @@ pub const TAG_HEADER_BTN: u32 = 3;
 pub const TAG_COMPOSER_BTN: u32 = 7;
 pub const TAG_MENU_CHANNEL: u32 = 4;
 pub const TAG_CMD_ROOT: u32 = 6;
+pub const TAG_MSG_RETRY_MENU: u32 = 8;
+pub const TAG_MSG_RETRY_BTN: u32 = 9;
+pub const TAG_MSG_RETRY_CLICK: u32 = 16;
 pub const TAG_GATEWAY_READY: u32 = 10;
 pub const TAG_GATEWAY_USER: u32 = 11;
 pub const TAG_GATEWAY_MSG_CREATE: u32 = 12;
@@ -48,6 +51,7 @@ pub const TAG_DEFER_BATCH: u32 = 31;
 pub const TAG_DEFER_LOADING: u32 = 32;
 pub const TAG_DEFER_SAVE_CACHE: u32 = 33;
 pub const TAG_DEFER_THREAD: u32 = 35;
+pub const TAG_DEFER_RETRY: u32 = 37;
 
 // Channel settings dialog tags
 pub const TAG_CH_ROOT: u32 = 100;
@@ -94,8 +98,10 @@ pub struct OutgoingDialogDraft {
 pub enum ActiveDialog {
    None,
    Channel {
-      _mounted: Mounted,
-      draft:    ChannelDialogDraft,
+      _mounted:     Mounted,
+      toggle_node:  Node,
+      toggle_label: String,
+      draft:        ChannelDialogDraft,
    },
    Manager {
       _mounted:    Mounted,
@@ -221,14 +227,15 @@ pub fn open_channel_dialog(channel_id: u64, cfg: &PluginSettings) -> Result<Acti
       root.insert(&note, None);
    }
 
+   let toggle_label: String = if cfg.translation_mode == "whitelist" {
+      "Enable translation in this channel".into()
+   } else {
+      "Save custom config for this channel".into()
+   };
    let toggle = Node::create(
       TAG_CH_TOGGLE,
       &Component::Toggle(Toggle {
-         label: if cfg.translation_mode == "whitelist" {
-            "Enable translation in this channel".into()
-         } else {
-            "Save custom config for this channel".into()
-         },
+         label: toggle_label.clone(),
          on:    draft.enabled_in_list,
       }),
    )
@@ -360,6 +367,8 @@ pub fn open_channel_dialog(channel_id: u64, cfg: &PluginSettings) -> Result<Acti
 
    Ok(ActiveDialog::Channel {
       _mounted: mounted,
+      toggle_node: toggle,
+      toggle_label,
       draft,
    })
 }
