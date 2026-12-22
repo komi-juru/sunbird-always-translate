@@ -592,9 +592,25 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
 async fn translate_and_send_composer(channel_override: Option<u64>) {
    let cfg = PluginSettings::load();
    let Some(ch_id) = channel_override.or_else(|| current_place().channel) else {
-      toast("Open a channel first.");
       return;
    };
+
+   let mut eff = STATE.with_borrow_mut(|st| st.get_channel_config(ch_id, &cfg));
+   if !eff.allowed {
+      let should_lookup = STATE.with_borrow_mut(|st| st.thread_checked.insert(ch_id));
+      if should_lookup && lookup_thread_parent(ch_id).await.is_some() {
+         eff = STATE.with_borrow_mut(|st| st.get_channel_config(ch_id, &cfg));
+      }
+      if !eff.allowed {
+         return;
+      }
+   }
+
+   let engine = STATE.with_borrow(|st| st.effective_engine(eff.config.as_ref(), &cfg));
+   if engine == "disable" {
+      return;
+   }
+
    let Some(original) = messages::composer_text() else {
       toast("Type a message first.");
       return;
@@ -611,12 +627,10 @@ async fn translate_and_send_composer(channel_override: Option<u64>) {
    }
    let _guard = OutgoingGuard(ch_id);
 
-   let (eff, current_uid, locale) = STATE.with_borrow_mut(|st| {
-      let eff = st.get_channel_config(ch_id, &cfg);
+   let (current_uid, locale) = STATE.with_borrow(|st| {
       let uid = st.current_user_id.or_else(host::current_user);
-      (eff, uid, st.discord_locale.clone())
+      (uid, st.discord_locale.clone())
    });
-   let engine = STATE.with_borrow(|st| st.effective_engine(eff.config.as_ref(), &cfg));
    let Some(provider) = Provider::from_engine(&engine) else {
       show_toast("Select Gemini or OpenAI in Settings → Sunbird → AlwaysTranslate first.", true);
       return;
