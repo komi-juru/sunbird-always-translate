@@ -190,9 +190,24 @@ pub fn format_with_style(text: &str, style: &str) -> String {
    match style {
       "quote" => format!(">>> {clean}"),
       "quote-sub" => {
+         let mut in_code_block = false;
          clean
             .lines()
-            .map(|line| format!("> -# {line}"))
+            .map(|line| {
+               let trimmed = line.trim();
+               if trimmed.starts_with("```") {
+                  in_code_block = !in_code_block;
+                  return format!("> {line}");
+               }
+               if trimmed.is_empty() {
+                  return String::new();
+               }
+               if in_code_block {
+                  format!("> {line}")
+               } else {
+                  format!("> -# {line}")
+               }
+            })
             .collect::<Vec<_>>()
             .join("\n")
       },
