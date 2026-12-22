@@ -211,6 +211,7 @@ pub fn format_with_style(text: &str, style: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n")
       },
+      "plain-small" => strip_plain_discord_tags(clean),
       _ => clean.to_owned(),
    }
 }
@@ -488,8 +489,56 @@ fn is_user_mention(s: &str) -> bool {
    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_channel_mention(s: &str) -> bool {
+   let Some(digits) = s.strip_prefix("<#").and_then(|x| x.strip_suffix('>')) else {
+      return false;
+   };
+   !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn strip_unicode_emojis(text: &str) -> String {
    text.chars().filter(|&c| !is_emoji_char(c)).collect()
+}
+
+pub fn strip_plain_discord_tags(text: &str) -> String {
+   let mut out = String::with_capacity(text.len());
+   let mut i = 0;
+   while i < text.len() {
+      if text.as_bytes()[i] == b'<'
+         && let Some(rel_end) = text[i + 1..].find('>')
+      {
+         let end = i + 1 + rel_end + 1;
+         let span = &text[i..end];
+         if is_custom_emoji(span) || is_user_mention(span) || is_channel_mention(span) {
+            i = end;
+            continue;
+         }
+      }
+      let ch = text[i..].chars().next().unwrap();
+      out.push(ch);
+      i += ch.len_utf8();
+   }
+   out.lines()
+      .map(|line| {
+         let mut collapsed = String::with_capacity(line.len());
+         let mut prev_space = false;
+         for ch in line.chars() {
+            if ch == ' ' {
+               if !prev_space {
+                  collapsed.push(' ');
+                  prev_space = true;
+               }
+            } else {
+               collapsed.push(ch);
+               prev_space = false;
+            }
+         }
+         collapsed.trim().to_owned()
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+      .trim()
+      .to_owned()
 }
 
 pub struct TokenizedText {

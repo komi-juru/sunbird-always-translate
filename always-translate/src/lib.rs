@@ -95,6 +95,7 @@ use crate::ui::{
    TAG_COMPOSER_BTN,
    TAG_DECOR_CHANNEL,
    TAG_DECOR_MSG,
+   TAG_DECOR_MSG_PLAIN,
    TAG_DEFER_BATCH,
    TAG_DEFER_LOADING,
    TAG_DEFER_LOOKUP,
@@ -143,8 +144,9 @@ struct HeaderButton {
 
 #[derive(Default)]
 struct Registrations {
-   msg_decor:      Option<Decorator>,
-   chan_decor:     Option<Decorator>,
+   msg_decor:       Option<Decorator>,
+   msg_plain_decor: Option<Decorator>,
+   chan_decor:      Option<Decorator>,
    header_btn:     Option<HeaderButton>,
    composer_btn:   Option<Mounted>,
    channel_menu:   Option<Action>,
@@ -200,6 +202,9 @@ fn refresh_header_button(channel_override: Option<u64>) {
 fn invalidate_message(id: Option<u64>) {
    REGS.with_borrow(|r| {
       if let Some(ref d) = r.msg_decor {
+         d.invalidate(id);
+      }
+      if let Some(ref d) = r.msg_plain_decor {
          d.invalidate(id);
       }
    });
@@ -951,10 +956,9 @@ impl Plugin for AlwaysTranslate {
 
       let mut regs = Registrations::default();
 
-      // 1. Inline message translation decorator (Discord markup with color)
-      regs.msg_decor = decorate(TAG_DECOR_MSG, Decoration::MessageContentMarkup.name(), 0)
-         .or_else(|_| decorate(TAG_DECOR_MSG, Decoration::MessageContent.name(), 0))
-         .ok();
+      // 1. Inline message translation decorators (markup + 12px plain-small)
+      regs.msg_decor = decorate(TAG_DECOR_MSG, Decoration::MessageContentMarkup.name(), 0).ok();
+      regs.msg_plain_decor = decorate(TAG_DECOR_MSG_PLAIN, Decoration::MessageContent.name(), 0).ok();
 
       // 2. Channel list badge decorator
       regs.chan_decor = decorate(TAG_DECOR_CHANNEL, Decoration::ChannelEnd.name(), 0).ok();
@@ -1117,7 +1121,12 @@ impl Plugin for AlwaysTranslate {
                tint:   None,
             })
          },
-         TAG_DECOR_MSG => {
+         TAG_DECOR_MSG | TAG_DECOR_MSG_PLAIN => {
+            let use_plain = cfg.translation_style == "plain-small";
+            if (tag == TAG_DECOR_MSG_PLAIN) != use_plain {
+               return None;
+            }
+
             // Fast path during fade-in: skip channel/language/cache-key recomputation
             if let Some((text, started)) = STATE.with_borrow(|st| {
                let &started = st.fade_in_started.get(&id)?;

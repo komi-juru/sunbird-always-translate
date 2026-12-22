@@ -29,6 +29,7 @@ use crate::sunbird::plugin::{
 
 // Top-level action & decorator tags
 pub const TAG_DECOR_MSG: u32 = 1;
+pub const TAG_DECOR_MSG_PLAIN: u32 = 17;
 pub const TAG_DECOR_CHANNEL: u32 = 2;
 pub const TAG_HEADER_BTN: u32 = 3;
 pub const TAG_COMPOSER_BTN: u32 = 7;

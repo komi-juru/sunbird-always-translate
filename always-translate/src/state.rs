@@ -290,9 +290,10 @@ pub fn define_plugin_settings() {
          Some("Visual style for translated lines."),
          SettingKind::Select(SettingSelect {
             options: vec![
-               SettingChoice { value: "quote".into(), label: "Quote bar (>>> )".into() },
-               SettingChoice { value: "quote-sub".into(), label: "Quote bar + Subtext (>>> -# )".into() },
-               SettingChoice { value: "none".into(), label: "None".into() },
+               SettingChoice { value: "quote".into(), label: "Quote bar (14px · Full)".into() },
+               SettingChoice { value: "quote-sub".into(), label: "Quote subtext (11px · Muted)".into() },
+               SettingChoice { value: "plain-small".into(), label: "Compact text (12px · Text only)".into() },
+               SettingChoice { value: "none".into(), label: "Clean inline (14px · Full)".into() },
             ],
             default: "quote".into(),
          }),
