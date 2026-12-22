@@ -1,5 +1,5 @@
 pub const TRANSLATION_PROMPT_REVISION: u32 = 5;
-pub const MAX_BATCH_MESSAGES: usize = 30;
+pub const MAX_BATCH_MESSAGES: usize = 50;
 pub const MAX_TRANSLATION_CHARS: usize = 3000;
 pub const BATCH_DEBOUNCE_MS: u32 = 200;
 pub const CACHE_MAX_SIZE: usize = 1000;

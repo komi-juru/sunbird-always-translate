@@ -396,13 +396,13 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
    }
 }
 
-fn enqueue_for_batch(task: PendingBatchTask) {
+fn enqueue_for_batch(task: PendingBatchTask, queue_cap: usize) {
    let ch_id = task.channel_id;
    let (start_timer, dropped_ids) = STATE.with_borrow_mut(|st| {
       let q = st.batch_queues.entry(ch_id).or_default();
       q.push(task);
       let mut dropped = Vec::new();
-      while q.len() > MAX_BATCH_MESSAGES {
+      while q.len() > queue_cap {
          let old = q.remove(0);
          st.in_flight_msgs.remove(&old.message_id);
          dropped.push(old.message_id);
@@ -1177,7 +1177,12 @@ impl Plugin for AlwaysTranslate {
                EvalOutcome::None => None,
                EvalOutcome::EnqueueBatch(task) => {
                   let started = STATE.with_borrow_mut(|st| *st.loading_started_at.get_or_insert_with(host::now));
-                  enqueue_for_batch(task);
+                  let cap = if cfg.preload_channel_messages {
+                     MAX_BATCH_MESSAGES * 2
+                  } else {
+                     MAX_BATCH_MESSAGES
+                  };
+                  enqueue_for_batch(task, cap);
                   Some(make_loading_rendered(started, &cfg))
                },
             }
@@ -1363,11 +1368,21 @@ impl Plugin for AlwaysTranslate {
          }
       }
       if !stored.is_empty() {
+         let ch_id = stored[0].channel_id;
          STATE.with_borrow_mut(|st| {
-            for m in stored {
-               st.record_message(m);
+            for m in &stored {
+               st.record_message(m.clone());
             }
          });
+         let cfg = PluginSettings::load();
+         if cfg.preload_channel_messages && current_place().channel == Some(ch_id) {
+            let cap = MAX_BATCH_MESSAGES * 2;
+            for msg in &stored {
+               if let EvalOutcome::EnqueueBatch(task) = evaluate_message_sync(msg, &cfg) {
+                  enqueue_for_batch(task, cap);
+               }
+            }
+         }
       }
    }
 

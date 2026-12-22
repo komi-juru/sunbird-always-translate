@@ -55,9 +55,10 @@ pub struct PluginSettings {
    pub openai_model:       String,
    pub target_lang:        String,
    pub translation_mode:   String,
-   pub translation_tone:   String,
-   pub translate_embeds:   bool,
-   pub translation_style:  String,
+   pub translation_tone:         String,
+   pub translate_embeds:         bool,
+   pub preload_channel_messages: bool,
+   pub translation_style:        String,
    pub use_custom_color:   bool,
    pub translation_color:  String,
 }
@@ -73,9 +74,10 @@ impl PluginSettings {
          openai_model:       get_text_or("openaiModel", Provider::OpenAi.default_model()),
          target_lang:        get_text_or("targetLang", "auto"),
          translation_mode:   get_text_or("translationMode", "global"),
-         translation_tone:   get_text_or("translationTone", "natural"),
-         translate_embeds:   get_bool_or("translateEmbeds", true),
-         translation_style:  get_text_or("translationStyle", "quote"),
+         translation_tone:         get_text_or("translationTone", "natural"),
+         translate_embeds:         get_bool_or("translateEmbeds", true),
+         preload_channel_messages: get_bool_or("preloadChannelMessages", false),
+         translation_style:        get_text_or("translationStyle", "quote"),
          use_custom_color:   get_bool_or("useCustomColor", false),
          translation_color:  get_text_or("translationColor", "#9aff99"),
       }
@@ -282,6 +284,12 @@ pub fn define_plugin_settings() {
          "Translate embeds & forwards",
          Some("Translate rich embeds and forwarded messages when there is no message text."),
          SettingKind::Switch(SwitchSpec { default: true, holds: None }),
+      ),
+      basic_field(
+         "preloadChannelMessages",
+         "Preload all fetched messages",
+         Some("Also translate off-screen messages loaded when opening or scrolling a channel."),
+         SettingKind::Switch(SwitchSpec { default: false, holds: None }),
       ),
       // ── Appearance ──
       basic_field(
