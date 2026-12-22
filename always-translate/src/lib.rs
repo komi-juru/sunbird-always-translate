@@ -35,7 +35,6 @@ use sunbird::plugin::{
       add_menu_action,
       add_message_action,
       add_message_button,
-      add_message_click,
       copy,
       current_place,
       decorate,
@@ -99,7 +98,6 @@ use crate::ui::{
    TAG_DEFER_BATCH,
    TAG_DEFER_LOADING,
    TAG_DEFER_LOOKUP,
-   TAG_DEFER_RETRY,
    TAG_DEFER_SAVE_CACHE,
    TAG_DEFER_THREAD,
    TAG_DISCORD_OBS_MESSAGES,
@@ -115,7 +113,6 @@ use crate::ui::{
    TAG_MGR_EDIT_BASE,
    TAG_MGR_REMOVE_BASE,
    TAG_MSG_RETRY_BTN,
-   TAG_MSG_RETRY_CLICK,
    TAG_MSG_RETRY_MENU,
    TAG_OUT_CANCEL,
    TAG_OUT_COPY,
@@ -150,10 +147,9 @@ struct Registrations {
    header_btn:     Option<HeaderButton>,
    composer_btn:   Option<Mounted>,
    channel_menu:   Option<Action>,
-   msg_retry_menu: Option<Action>,
-   msg_retry_btn:  Option<Action>,
-   msg_retry_click: Option<Mounted>,
-   slash_cmd:      Option<Command>,
+   msg_retry_menu:  Option<Action>,
+   msg_retry_btn:   Option<Action>,
+   slash_cmd:       Option<Command>,
    gw_subs:        Vec<Subscription>,
    obs_messages:   Option<Interceptor>,
 }
@@ -299,9 +295,15 @@ fn make_loading_rendered(started_at: u64, cfg: &PluginSettings) -> Rendered {
 }
 
 fn make_failed_rendered(cfg: &PluginSettings) -> Rendered {
+   // Avoid `-# ` on failure so Sunbird's LineKind::Subtext doesn't override FAILED_COLOR to gray.
+   let text = match cfg.translation_style.as_str() {
+      "quote" => ">>> ⚠ Translation failed".to_owned(),
+      "quote-sub" => "> ⚠ Translation failed".to_owned(),
+      _ => "⚠ Translation failed".to_owned(),
+   };
    Rendered {
       pieces: vec![Piece {
-         text:  format_with_style("Translation failed  ↻", &cfg.translation_style),
+         text,
          color: Some(FAILED_COLOR),
          icons: Vec::new(),
       }],
@@ -396,10 +398,20 @@ fn evaluate_message_sync(msg: &StoredMessage, cfg: &PluginSettings) -> EvalOutco
 
 fn enqueue_for_batch(task: PendingBatchTask) {
    let ch_id = task.channel_id;
-   let start_timer = STATE.with_borrow_mut(|st| {
-      st.batch_queues.entry(ch_id).or_default().push(task);
-      st.batch_timer_active.insert(ch_id)
+   let (start_timer, dropped_ids) = STATE.with_borrow_mut(|st| {
+      let q = st.batch_queues.entry(ch_id).or_default();
+      q.push(task);
+      let mut dropped = Vec::new();
+      while q.len() > MAX_BATCH_MESSAGES {
+         let old = q.remove(0);
+         st.in_flight_msgs.remove(&old.message_id);
+         dropped.push(old.message_id);
+      }
+      (st.batch_timer_active.insert(ch_id), dropped)
    });
+   for mid in dropped_ids {
+      invalidate_message(Some(mid));
+   }
    ensure_loading_loop();
    if start_timer {
       host::defer(TAG_DEFER_BATCH, ch_id);
@@ -558,13 +570,13 @@ async fn run_batch_group(
                      },
                      Err(err) => {
                         fail_count += 1;
-                        st.failed_msgs.insert(task.message_id);
+                        st.mark_failed(task.message_id);
                         log::write(Level::Debug, &format!("Batch postprocess failed: {}", err.message));
                      },
                   }
                } else {
                   fail_count += 1;
-                  st.failed_msgs.insert(task.message_id);
+                  st.mark_failed(task.message_id);
                }
             }
          });
@@ -591,7 +603,7 @@ async fn run_batch_group(
          STATE.with_borrow_mut(|st| {
             for (task, _) in tokenized_entries {
                st.in_flight_msgs.remove(&task.message_id);
-               st.failed_msgs.insert(task.message_id);
+               st.mark_failed(task.message_id);
                ids.push(task.message_id);
             }
          });
@@ -712,7 +724,7 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
          );
          STATE.with_borrow_mut(|st| {
             st.in_flight_msgs.remove(&msg_id);
-            st.failed_msgs.insert(msg_id);
+            st.mark_failed(msg_id);
          });
          show_toast(&format!("Translation error {}", err.display_with_status()), true);
       },
@@ -721,6 +733,10 @@ async fn translate_live_message(msg: StoredMessage, cfg: PluginSettings) {
 }
 
 async fn retry_stored_message(msg: StoredMessage) {
+   let current_uid = STATE.with_borrow(|st| st.current_user_id).or_else(host::current_user);
+   if current_uid.is_some() && msg.author_id == current_uid {
+      return;
+   }
    let cfg = PluginSettings::load();
    let msg_id = msg.id;
    let ch_id = msg.channel_id;
@@ -737,7 +753,7 @@ async fn retry_stored_message(msg: StoredMessage) {
       }
       let target_lang = resolve_reading_language(&cfg.target_lang, &st.discord_locale);
       let cache_key = st.cache_key(ch_id, &engine, &target_lang, &text, &cfg);
-      st.cache_map.remove(&cache_key);
+      st.cache_remove(&cache_key);
    });
    invalidate_message(Some(msg_id));
    translate_live_message(msg, cfg).await;
@@ -1019,7 +1035,6 @@ impl Plugin for AlwaysTranslate {
       };
       regs.msg_retry_menu = add_message_action(TAG_MSG_RETRY_MENU, &retry_action).ok();
       regs.msg_retry_btn = add_message_button(TAG_MSG_RETRY_BTN, &retry_action).ok();
-      regs.msg_retry_click = add_message_click(TAG_MSG_RETRY_CLICK).ok();
 
       // 5. Slash command /alwaystranslate
       regs.slash_cmd = register_slash_command();
@@ -1241,21 +1256,6 @@ impl Plugin for AlwaysTranslate {
                }
             }
          },
-         TAG_DEFER_RETRY => {
-            let stored = STATE.with_borrow(|st| st.msg_by_id.get(&id).cloned()).or_else(|| {
-               let drawn = stores::drawn_message(id)?;
-               stored_message_from_json(&drawn.json())
-            });
-            let msg = match stored {
-               Some(m) => Some(m),
-               None => stores::find_message(id)
-                  .await
-                  .and_then(|m| stored_message_from_json(&m.json())),
-            };
-            if let Some(m) = msg {
-               retry_stored_message(m).await;
-            }
-         },
          _ => {},
       }
    }
@@ -1375,6 +1375,11 @@ impl Plugin for AlwaysTranslate {
       let Some(msg_id) = message.id() else {
          return false;
       };
+      let current_uid = STATE.with_borrow(|st| st.current_user_id).or_else(host::current_user);
+      let author_id = message.author().and_then(|u| u.id());
+      if current_uid.is_some() && author_id == current_uid {
+         return false;
+      }
       match tag {
          TAG_MSG_RETRY_BTN => STATE.with_borrow(|st| st.failed_msgs.contains(&msg_id)),
          TAG_MSG_RETRY_MENU => {
@@ -1390,30 +1395,6 @@ impl Plugin for AlwaysTranslate {
          },
          _ => false,
       }
-   }
-
-   fn message_clicked(tag: u32, message: &DiscordMessage) -> bool {
-      if tag != TAG_MSG_RETRY_CLICK {
-         return false;
-      }
-      let Some(msg_id) = message.id() else {
-         return false;
-      };
-      let is_failed = STATE.with_borrow_mut(|st| {
-         if !st.failed_msgs.remove(&msg_id) {
-            return false;
-         }
-         if !st.msg_by_id.contains_key(&msg_id)
-            && let Some(stored) = stored_message_from_json(&message.json())
-         {
-            st.record_message(stored);
-         }
-         true
-      });
-      if is_failed {
-         host::defer(TAG_DEFER_RETRY, msg_id);
-      }
-      is_failed
    }
 
    async fn message_action(tag: u32, _child: Option<u32>, message: &DiscordMessage) {

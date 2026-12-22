@@ -792,6 +792,20 @@ impl AppState {
       self.cache_dirty = true;
    }
 
+   pub fn cache_remove(&mut self, key: &str) {
+      if self.cache_map.remove(key).is_some() {
+         self.cache_order.retain(|k| k != key);
+         self.cache_dirty = true;
+      }
+   }
+
+   pub fn mark_failed(&mut self, msg_id: u64) {
+      if self.failed_msgs.len() >= 500 {
+         self.failed_msgs.clear();
+      }
+      self.failed_msgs.insert(msg_id);
+   }
+
    pub fn flush_cache_to_disk(&mut self) -> bool {
       if !self.cache_dirty {
          return true;

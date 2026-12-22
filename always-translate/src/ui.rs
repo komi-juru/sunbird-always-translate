@@ -37,7 +37,6 @@ pub const TAG_MENU_CHANNEL: u32 = 4;
 pub const TAG_CMD_ROOT: u32 = 6;
 pub const TAG_MSG_RETRY_MENU: u32 = 8;
 pub const TAG_MSG_RETRY_BTN: u32 = 9;
-pub const TAG_MSG_RETRY_CLICK: u32 = 16;
 pub const TAG_GATEWAY_READY: u32 = 10;
 pub const TAG_GATEWAY_USER: u32 = 11;
 pub const TAG_GATEWAY_MSG_CREATE: u32 = 12;
@@ -52,7 +51,6 @@ pub const TAG_DEFER_BATCH: u32 = 31;
 pub const TAG_DEFER_LOADING: u32 = 32;
 pub const TAG_DEFER_SAVE_CACHE: u32 = 33;
 pub const TAG_DEFER_THREAD: u32 = 35;
-pub const TAG_DEFER_RETRY: u32 = 37;
 
 // Channel settings dialog tags
 pub const TAG_CH_ROOT: u32 = 100;
