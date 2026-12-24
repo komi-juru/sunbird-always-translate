@@ -1,3 +1,5 @@
+<img width="1280" height="721" alt="Honeycam export 2026-12-25 01-00-52" src="https://github.com/user-attachments/assets/95cdae9a-4838-4acf-9f1f-6f458a24f898" />
+
 # AlwaysTranslate for Sunbird
 
 Automatically translate messages as you chat on [Sunbird](https://github.com/sunbird-tools/sunbird/) (Discord Phoenix), ported from [AlwaysTranslate](https://github.com/komi-juru/AlwaysTranslate).
